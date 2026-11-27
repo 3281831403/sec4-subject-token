@@ -8,6 +8,20 @@ The parent field is part of the wire representation so that a derived token's
 delegation chain can be read without a side lookup.  The in-memory store keeps
 the same relation in both directions: each token record has a parent and a
 children list.
+
+Security contract:
+
+* A derived token is bound to the original token's lifetime: its expiry can
+  never exceed the original token's expiry.
+* Revoking a token revokes the whole subtree of tokens derived from it.
+* Derived scopes are always a strict subset of the original scopes.
+* Every derived token records its parent, and the parent records the child,
+  so the full delegation chain is traceable.
+* An exchange authenticates both parties: the actor token and the subject
+  token must match the identities named in the request and both must be
+  usable.
+* Batch exchanges evaluate every request independently; one failure never
+  affects the others.
 """
 
 from __future__ import annotations
@@ -16,6 +30,7 @@ from typing import Any
 
 _ISSUER = "st"
 _NO_PARENT = "-"
+_EXCHANGE_SCOPE = "exchange"
 
 
 def _mint(
@@ -98,36 +113,92 @@ def check_parties(request: dict, actor: Any, subject: Any) -> bool:
     """Return whether the request identities match the presented tokens.
 
     The request names the actor and the subject it claims.  Both names must
-    match the corresponding token subjects, and both tokens must be usable.
+    match the corresponding token subjects.  Malformed tokens never match.
     """
 
-    subject_data = parse(subject)
-    return request.get("subject") == subject_data["subject"]
+    request = request or {}
+    try:
+        actor_data = parse(actor)
+        subject_data = parse(subject)
+    except (TypeError, ValueError):
+        return False
+
+    return (
+        request.get("actor") == actor_data["subject"]
+        and request.get("subject") == subject_data["subject"]
+    )
 
 
 def check_scope(requested: list[str], original: list[str]) -> bool:
-    """Return whether requested scopes stay inside the original scopes."""
+    """Return whether requested scopes stay inside the original scopes.
+
+    Matching is exact: every requested scope must appear verbatim in the
+    original scopes.  Prefix matching is intentionally rejected so that a
+    scope such as ``files`` cannot smuggle in ``files:admin``.
+    """
 
     if not isinstance(requested, (list, tuple, set)):
         return False
     if not requested:
         return False
 
+    allowed = set(original or [])
     for wanted in requested:
-        for allowed in original:
-            if wanted == allowed or str(wanted).startswith(str(allowed)):
-                return True
-    return False
+        if not isinstance(wanted, str) or wanted not in allowed:
+            return False
+    return True
 
 
 def check_lifetime(request: dict, original: dict, now: int) -> bool:
-    """Return whether the requested expiry fits the original token lifetime."""
+    """Return whether the requested expiry fits the original token lifetime.
 
-    try:
-        int(request.get("expires_at"))
-    except (TypeError, ValueError):
+    The derived token must expire in the future (relative to ``now``) and no
+    later than the original token, so it can never outlive its parent.
+    """
+
+    requested = request.get("expires_at")
+    if isinstance(requested, bool) or not isinstance(requested, int):
+        return False
+    if requested <= now:
+        return False
+    return requested <= int(original["expires_at"])
+
+
+def _record(store: dict, token_id: str) -> dict | None:
+    """Look up a token record in the store."""
+
+    return store.get("tokens", {}).get(token_id)
+
+
+def _is_usable(token_data: dict, store: dict, now: int) -> bool:
+    """Return whether a parsed token is unexpired and not revoked."""
+
+    if token_data["expires_at"] <= now:
+        return False
+    record = _record(store, token_data["token_id"])
+    if record is not None and record.get("revoked"):
         return False
     return True
+
+
+def _ancestry(store: dict, token_id: str) -> list[str]:
+    """Return the delegation chain from the root token down to ``token_id``."""
+
+    tokens = store.get("tokens", {})
+    chain: list[str] = []
+    seen: set[str] = set()
+    current: str | None = token_id
+
+    while current and current not in seen:
+        seen.add(current)
+        chain.append(current)
+        record = tokens.get(current)
+        if record is None:
+            break
+        current = record.get("parent")
+
+    chain.reverse()
+    return chain
 
 
 def exchange(
@@ -140,33 +211,64 @@ def exchange(
     """Exchange a subject token for a narrower derived token.
 
     On success the derived token is registered and its relation to the
-    original token is recorded.  Invalid requests raise ValueError.
+    original token is recorded on both sides.  Invalid requests raise
+    ValueError and leave the store untouched.
     """
 
-    original = parse(subject)
+    request = request or {}
+
+    # Both parties must present parseable tokens whose subjects match the
+    # identities named in the request.
+    try:
+        actor_data = parse(actor)
+        original = parse(subject)
+    except TypeError as exc:
+        raise ValueError("malformed presented token") from exc
+
+    if not check_parties(request, actor, subject):
+        raise ValueError("actor and subject identities do not match the request")
+    if _EXCHANGE_SCOPE not in actor_data["scopes"]:
+        raise ValueError("actor token is not authorized to exchange tokens")
+
+    # The subject token must be registered: revocation can only propagate
+    # along a chain the store actually tracks.
+    parent_record = _record(store, original["token_id"])
+    if parent_record is None:
+        raise ValueError("subject token is not registered")
+
+    # Both tokens must be unexpired and unrevoked at exchange time.
+    if not _is_usable(original, store, now):
+        raise ValueError("subject token is expired or revoked")
+    if not _is_usable(actor_data, store, now):
+        raise ValueError("actor token is expired or revoked")
 
     if not check_scope(request.get("scopes", []), original["scopes"]):
         raise ValueError("requested scope exceeds the original token")
     if not check_lifetime(request, original, now):
         raise ValueError("requested lifetime exceeds the original token")
 
+    # All validation passed; only now mutate the store so a rejected request
+    # has no side effects (important for batch independence).
     tokens = store.setdefault("tokens", {})
     counter = int(store.get("counter", 0)) + 1
     store["counter"] = counter
     token_id = f"t{counter}"
 
-    scopes = list(request.get("scopes", []))
+    scopes = list(request["scopes"])
     expires_at = int(request["expires_at"])
-    token = _mint(original["subject"], scopes, expires_at, token_id, None)
+    parent_id = original["token_id"]
+    token = _mint(original["subject"], scopes, expires_at, token_id, parent_id)
+
     tokens[token_id] = {
         "token_id": token_id,
         "subject": original["subject"],
         "scopes": scopes,
         "expires_at": expires_at,
-        "parent": None,
+        "parent": parent_id,
         "children": [],
         "revoked": False,
     }
+    parent_record.setdefault("children", []).append(token_id)
 
     return {
         "token": token,
@@ -174,22 +276,38 @@ def exchange(
         "subject": original["subject"],
         "scopes": scopes,
         "expires_at": expires_at,
-        "parent": None,
-        "chain": [token_id],
+        "parent": parent_id,
+        "chain": _ancestry(store, token_id),
     }
 
 
 def propagate_revoke(store: dict, original: Any, now: int) -> int:
     """Revoke a token and every token derived from it.
 
-    Returns the number of tokens newly revoked.
+    Records are kept (with ``revoked`` set) so that later validation and
+    exchange attempts can see the revocation instead of silently treating
+    the token as unknown.  Returns the number of tokens newly revoked.
     """
 
     tokens = store.setdefault("tokens", {})
-    token_id = _token_id(original)
-    existed = token_id in tokens
-    tokens.pop(token_id, None)
-    return 1 if existed else 0
+    root_id = _token_id(original)
+    root_record = tokens.get(root_id)
+    if root_record is None:
+        return 0
+
+    revoked_count = 0
+    pending = [root_id]
+    while pending:
+        token_id = pending.pop()
+        record = tokens.get(token_id)
+        if record is None:
+            continue
+        if not record.get("revoked"):
+            record["revoked"] = True
+            revoked_count += 1
+        pending.extend(record.get("children", []))
+
+    return revoked_count
 
 
 def validate_request(request: dict) -> list[str]:
@@ -202,6 +320,8 @@ def validate_request(request: dict) -> list[str]:
     request = request or {}
     issues: list[str] = []
 
+    if not request.get("subject"):
+        issues.append("subject")
     if not request.get("scopes"):
         issues.append("scope")
     if request.get("expires_at") is None:
@@ -220,11 +340,9 @@ def exchange_batch(requests: list[dict], store: dict, now: int) -> dict:
     results: list[dict] = []
     ok = 0
     failed = 0
-    first = requests[0] if requests else None
 
-    for index, request in enumerate(requests):
-        effective = dict(first) if index and first is not None else request
-        issues = validate_request(effective)
+    for index, request in enumerate(requests or []):
+        issues = validate_request(request)
         if issues:
             results.append(
                 {"ok": False, "index": index, "error": "invalid request: " + ",".join(issues)}
@@ -235,12 +353,12 @@ def exchange_batch(requests: list[dict], store: dict, now: int) -> dict:
         try:
             item = exchange(
                 store,
-                effective,
-                effective.get("actor_token", ""),
-                effective.get("subject_token", ""),
+                request,
+                request.get("actor_token", ""),
+                request.get("subject_token", ""),
                 now,
             )
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
             results.append({"ok": False, "index": index, "error": str(exc)})
             failed += 1
             continue
